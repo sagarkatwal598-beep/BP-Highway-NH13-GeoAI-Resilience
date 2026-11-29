@@ -479,3 +479,13 @@ with tab_data:
             "slope_deg": "Slope (°)",
             "height_above_river_m": "River Clearance (m)",
             "detour_penalty_hr": "Detour (hr)",
+            "active_score": score_label,
+        })
+    )
+    st.dataframe(reg_df, use_container_width=True, height=400)
+    st.download_button(
+        "Download Priority Table (CSV)",
+        data=reg_df.to_csv(index=False).encode("utf-8"),
+        file_name="BP_Highway_Priority_Register.csv",
+        mime="text/csv",
+    )
