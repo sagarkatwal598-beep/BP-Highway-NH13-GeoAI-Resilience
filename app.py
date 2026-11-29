@@ -8,7 +8,7 @@ import folium
 from streamlit_folium import st_folium
 import plotly.express as px
 import plotly.graph_objects as go
-import pulp
+from scipy.optimize import milp, LinearConstraint, Bounds
 
 # ---------------------------------------------------------
 # 1. PAGE CONFIG & MINIMALIST EDITORIAL CSS
@@ -234,35 +234,42 @@ def prescribe_engineering_treatment(row):
             0.20,
         )
 
-@st.cache_data
+ @st.cache_data
 def solve_dor_budget_milp(df_opt_records, budget_npr_millions):
     """
-    0-1 Integer Linear Program (PuLP + CBC) selecting the optimal subset of 100m stations
-    that maximizes total weighted risk reduction within the annual DoR capital budget.
+    0-1 Integer Linear Program (SciPy HiGHS MILP) selecting the optimal subset of 100m stations
+    that maximizes weighted risk reduction within the annual DoR capital budget.
     """
     df_sub = pd.DataFrame(df_opt_records)
-    budget_lakhs = budget_npr_millions * 10.0  # 1 Crore = 100 Lakhs; 1 Million = 10 Lakhs
+    n = len(df_sub)
+    if n == 0:
+        return []
 
-    prob = pulp.LpProblem("DoR_NH13_Capital_Allocation", pulp.LpMaximize)
-    idx_list = df_sub.index.tolist()
-    x = pulp.LpVariable.dicts("fund_station", idx_list, cat="Binary")
+    budget_lakhs = float(budget_npr_millions) * 10.0
+    detour_weight = 1.0 + (df_sub["detour_penalty_hr"].to_numpy() / 3.0)
+    benefit = df_sub["active_score"].to_numpy() * df_sub["efficiency"].to_numpy() * detour_weight
+    costs = df_sub["est_cost_lakhs"].to_numpy()
 
-    # Objective: Maximize Risk Reduction * Strategic Detour Weight
-    detour_weight = 1.0 + (df_sub["detour_penalty_hr"] / 3.0)
-    benefit = df_sub["active_score"] * df_sub["efficiency"] * detour_weight
-    prob += pulp.lpSum(benefit[i] * x[i] for i in idx_list), "Total_Resilience_Gain"
-
-    # Constraint: Total Cost (NPR Lakhs) <= Annual Capital Budget (NPR Lakhs)
-    prob += (
-        pulp.lpSum(df_sub.loc[i, "est_cost_lakhs"] * x[i] for i in idx_list) <= budget_lakhs,
-        "Annual_Budget_Ceiling",
+    # Minimize negative benefit subject to sum(cost_i * x_i) <= budget_lakhs, x_i in {0, 1}
+    res = milp(
+        c=-benefit,
+        integrality=np.ones(n),
+        bounds=Bounds(lb=np.zeros(n), ub=np.ones(n)),
+        constraints=LinearConstraint(A=costs.reshape(1, -1), lb=-np.inf, ub=budget_lakhs),
     )
 
-    prob.solve(pulp.PULP_CBC_CMD(msg=False))
+    if res.success and res.x is not None:
+        return [int(round(val)) for val in res.x]
 
-    selected_flags = [int(pulp.value(x[i]) or 0) for i in idx_list]
-    return selected_flags
-
+    # Fallback greedy ranking if solver hits numerical edge case
+    order = np.argsort(-(benefit / np.maximum(costs, 1e-6)))
+    flags = [0] * n
+    spent = 0.0
+    for idx in order:
+        if spent + costs[idx] <= budget_lakhs:
+            flags[idx] = 1
+            spent += costs[idx]
+    return flags
 # ---------------------------------------------------------
 # 3. SIDEBAR CONTROLS
 # ---------------------------------------------------------
