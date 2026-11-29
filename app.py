@@ -234,7 +234,7 @@ def prescribe_engineering_treatment(row):
             0.20,
         )
 
- @st.cache_data
+@st.cache_data
 def solve_dor_budget_milp(df_opt_records, budget_npr_millions):
     """
     0-1 Integer Linear Program (SciPy HiGHS MILP) selecting the optimal subset of 100m stations
