@@ -8,12 +8,13 @@ import folium
 from streamlit_folium import st_folium
 import plotly.express as px
 import plotly.graph_objects as go
+import pulp
 
 # ---------------------------------------------------------
 # 1. PAGE CONFIG & MINIMALIST EDITORIAL CSS
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="BP Highway (NH13) | Corridor Resilience Explorer",
+    page_title="BP Highway (NH13) | Capital Optimization & Resilience",
     page_icon="🛣️",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -80,7 +81,7 @@ st.markdown("""
         margin-bottom: 0.25rem;
     }
     .metric-num {
-        font-size: 1.55rem;
+        font-size: 1.5rem;
         font-weight: 700;
         color: #111827;
         line-height: 1.2;
@@ -145,7 +146,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ---------------------------------------------------------
-# 2. DATA & LIVE RAINFALL LOADER
+# 2. DATA, LIVE RAINFALL & PHYSICS-DRIVEN COST ESTIMATOR
 # ---------------------------------------------------------
 @st.cache_data
 def load_corridor_data():
@@ -180,6 +181,88 @@ def fetch_live_monsoon_rain():
 
 gdf = gdf.merge(fetch_live_monsoon_rain(), on="dor_sector", how="left")
 
+def prescribe_engineering_treatment(row):
+    """
+    Assigns a physics-based DoR structural countermeasure and indicative cost
+    (NPR Lakhs per 100m chainage) based on river clearance, slope angle, and risk score.
+    """
+    score = row["active_score"]
+    hand = row["height_above_river_m"]
+    slope = row["slope_deg"]
+
+    if score >= 70:
+        if hand < 8.5 and slope >= 30.0:
+            return (
+                "Compound: Plum Concrete Toe Wall + Anchored Gabion Retaining Wall",
+                68.0,  # NPR 68 Lakhs / 100m
+                0.85,  # 85% risk reduction effectiveness
+            )
+        elif hand < 8.5:
+            return (
+                "River Scour: Plum Concrete Toe Wall + Flexible Gabion Launching Apron",
+                46.0,  # NPR 46 Lakhs / 100m
+                0.82,
+            )
+        else:
+            return (
+                "Slope Failure: Tiered Gabion Wall + Horizontal Sub-Drains + Shotcrete",
+                42.0,  # NPR 42 Lakhs / 100m
+                0.80,
+            )
+    elif score >= 50:
+        if hand < 10.0:
+            return (
+                "River Edge: Heavy Gabion Crate Revetment & Riprap Protection",
+                26.0,  # NPR 26 Lakhs / 100m
+                0.70,
+            )
+        return (
+            "Cut-Slope: Breast Wall + Bench Terracing & Bio-Engineering",
+            22.0,  # NPR 22 Lakhs / 100m
+            0.68,
+        )
+    elif score >= 35:
+        return (
+            "Drainage: Lined Trapezoidal Side-Drains + Cascade Chutes + Vetiver",
+            8.5,   # NPR 8.5 Lakhs / 100m
+            0.50,
+        )
+    else:
+        return (
+            "Routine: Seasonal Drain Clearing & Surface Patching",
+            1.8,   # NPR 1.8 Lakhs / 100m
+            0.20,
+        )
+
+@st.cache_data
+def solve_dor_budget_milp(df_opt_records, budget_npr_millions):
+    """
+    0-1 Integer Linear Program (PuLP + CBC) selecting the optimal subset of 100m stations
+    that maximizes total weighted risk reduction within the annual DoR capital budget.
+    """
+    df_sub = pd.DataFrame(df_opt_records)
+    budget_lakhs = budget_npr_millions * 10.0  # 1 Crore = 100 Lakhs; 1 Million = 10 Lakhs
+
+    prob = pulp.LpProblem("DoR_NH13_Capital_Allocation", pulp.LpMaximize)
+    idx_list = df_sub.index.tolist()
+    x = pulp.LpVariable.dicts("fund_station", idx_list, cat="Binary")
+
+    # Objective: Maximize Risk Reduction * Strategic Detour Weight
+    detour_weight = 1.0 + (df_sub["detour_penalty_hr"] / 3.0)
+    benefit = df_sub["active_score"] * df_sub["efficiency"] * detour_weight
+    prob += pulp.lpSum(benefit[i] * x[i] for i in idx_list), "Total_Resilience_Gain"
+
+    # Constraint: Total Cost (NPR Lakhs) <= Annual Capital Budget (NPR Lakhs)
+    prob += (
+        pulp.lpSum(df_sub.loc[i, "est_cost_lakhs"] * x[i] for i in idx_list) <= budget_lakhs,
+        "Annual_Budget_Ceiling",
+    )
+
+    prob.solve(pulp.PULP_CBC_CMD(msg=False))
+
+    selected_flags = [int(pulp.value(x[i]) or 0) for i in idx_list]
+    return selected_flags
+
 # ---------------------------------------------------------
 # 3. SIDEBAR CONTROLS
 # ---------------------------------------------------------
@@ -205,27 +288,34 @@ with st.sidebar:
         )
 
     st.divider()
+    st.markdown("**💰 DoR Annual Capital Budget**")
+    annual_budget_m = st.slider(
+        "Available Capital Budget (NPR Millions)",
+        min_value=100,
+        max_value=2500,
+        value=650,
+        step=50,
+        help="100 Million NPR = 10 Crore NPR. PuLP selects the highest-impact stations within this cap.",
+    )
+    st.caption(f"Equals **NPR {annual_budget_m / 10:.1f} Crore** ({annual_budget_m * 10:,} Lakhs)")
+
+    st.divider()
     selected_sectors = st.multiselect(
         "Corridor Sectors",
         options=list(gdf["dor_sector"].unique()),
         default=list(gdf["dor_sector"].unique()),
     )
 
-    st.divider()
-    st.caption(
-        "Built with 100m DoR chainage slicing, GEE satellite terrain, XGBoost + SHAP, NetworkX detours & WorldPop."
-    )
-
 if not selected_sectors:
     st.info("Select at least one corridor sector in the sidebar to view data.")
     st.stop()
 
-df_view = gdf[gdf["dor_sector"].isin(selected_sectors)].copy()
+df_view = gdf[gdf["dor_sector"].isin(selected_sectors)].copy().reset_index(drop=True)
 
 if mode == "Annual Maintenance Priority":
     df_view["active_score"] = df_view["risk_index"]
     score_label = "Resilience Risk Score"
-    pill_text = "Annual Capital Planning Mode"
+    pill_text = "Annual Capital Planning & PuLP Optimization Mode"
     pill_class = "status-pill"
 else:
     rain_input = df_view["live_72h_rain_mm"] + (135.0 if simulate_cloudburst else 0.0)
@@ -234,6 +324,26 @@ else:
     score_label = "Monsoon Alert Score"
     pill_text = "Monsoon Cloudburst Simulation Active" if simulate_cloudburst else "Live Open-Meteo Telemetry"
     pill_class = "status-pill alert"
+
+# Apply physics-based countermeasure & cost estimator
+treatments = df_view.apply(prescribe_engineering_treatment, axis=1)
+df_view["countermeasure"] = [t[0] for t in treatments]
+df_view["est_cost_lakhs"] = [t[1] for t in treatments]
+df_view["efficiency"] = [t[2] for t in treatments]
+
+# Solve PuLP MILP Budget Optimization (focusing on non-routine stations score >= 35)
+opt_candidates = df_view[df_view["active_score"] >= 35].copy().reset_index()
+if len(opt_candidates) > 0:
+    opt_records = opt_candidates[["active_score", "est_cost_lakhs", "efficiency", "detour_penalty_hr"]].to_dict("records")
+    funded_flags = solve_dor_budget_milp(opt_records, annual_budget_m)
+    opt_candidates["is_funded"] = funded_flags
+    funded_indices = set(opt_candidates[opt_candidates["is_funded"] == 1]["index"])
+    df_view["budget_status"] = [
+        "Funded (Optimal FY Plan)" if idx in funded_indices else ("Deferred (Budget Cap)" if df_view.loc[idx, "active_score"] >= 35 else "Routine Upkeep")
+        for idx in df_view.index
+    ]
+else:
+    df_view["budget_status"] = "Routine Upkeep"
 
 def get_tier_name(s):
     if s >= 70:
@@ -252,60 +362,64 @@ df_view["tier_label"] = df_view["active_score"].apply(get_tier_name)
 st.markdown(f"""
 <div class="clean-header">
     <span class="{pill_class}">{pill_text}</span>
-    <div class="header-title">BP Highway (NH13) Corridor Resilience Explorer</div>
-    <p class="header-sub">Dhulikhel – Nepalthok – Khurkot – Sindhulimadhi – Bardibas &nbsp;•&nbsp; 157.6 km across 1,577 stations (100m resolution)</p>
+    <div class="header-title">BP Highway (NH13) Corridor Resilience & Capital Optimizer</div>
+    <p class="header-sub">Dhulikhel – Nepalthok – Khurkot – Sindhulimadhi – Bardibas &nbsp;•&nbsp; 157.6 km across 1,577 stations (100m DoR chainage)</p>
 </div>
 """, unsafe_allow_html=True)
 
 crit_df = df_view[df_view["active_score"] >= 70]
+funded_df = df_view[df_view["budget_status"] == "Funded (Optimal FY Plan)"]
+total_need_cr = df_view[df_view["active_score"] >= 35]["est_cost_lakhs"].sum() / 100.0
+funded_spend_cr = funded_df["est_cost_lakhs"].sum() / 100.0
+
 k1, k2, k3, k4 = st.columns(4)
 
 with k1:
     st.markdown(f"""
     <div class="metric-box">
-        <div class="metric-title">Monitored Alignment</div>
-        <div class="metric-num">{len(df_view)*0.1:.1f} km</div>
-        <div class="metric-note">{len(df_view):,} chainage stations</div>
+        <div class="metric-title">Critical Intervention Need</div>
+        <div class="metric-num">{len(crit_df)*0.1:.1f} km</div>
+        <div class="metric-note">{len(crit_df)} Tier-1 stations (Score ≥ 70)</div>
     </div>""", unsafe_allow_html=True)
 
 with k2:
     st.markdown(f"""
     <div class="metric-box">
-        <div class="metric-title">Priority Intervention Zone</div>
-        <div class="metric-num">{len(crit_df)*0.1:.1f} km</div>
-        <div class="metric-note">{len(crit_df)} stations with score ≥ 70</div>
+        <div class="metric-title">Total Corridor Capital Need</div>
+        <div class="metric-num">NPR {total_need_cr:.1f} Cr</div>
+        <div class="metric-note">All Tier 1–3 structural works</div>
     </div>""", unsafe_allow_html=True)
 
 with k3:
-    max_det = df_view["detour_penalty_hr"].max() if len(df_view) else 0.0
     st.markdown(f"""
     <div class="metric-box">
-        <div class="metric-title">Max Regional Detour</div>
-        <div class="metric-num">+{max_det:.2f} hrs</div>
-        <div class="metric-note">Terai & Ramechhap lifelines</div>
+        <div class="metric-title">PuLP Optimal Funded Length</div>
+        <div class="metric-num">{len(funded_df)*0.1:.1f} km</div>
+        <div class="metric-note">{len(funded_df)} stations funded (NPR {funded_spend_cr:.2f} Cr)</div>
     </div>""", unsafe_allow_html=True)
 
 with k4:
     pop_val = int(df_view.drop_duplicates("dor_sector")["catchment_pop"].sum())
     st.markdown(f"""
     <div class="metric-box">
-        <div class="metric-title">5 km Catchment Population</div>
+        <div class="metric-title">5 km Catchment & Max Detour</div>
         <div class="metric-num">{pop_val:,}</div>
-        <div class="metric-note">WorldPop 100m estimate</div>
+        <div class="metric-note">+{df_view['detour_penalty_hr'].max():.2f} hrs max regional detour</div>
     </div>""", unsafe_allow_html=True)
 
 # ---------------------------------------------------------
-# 5. THREE CLEAN TABS
+# 5. FOUR CLEAN TABS
 # ---------------------------------------------------------
-tab_explore, tab_insights, tab_data = st.tabs([
+tab_explore, tab_optimizer, tab_insights, tab_data = st.tabs([
     "🗺️ Interactive Corridor Map",
+    "💰 PuLP Budget Optimizer & Costing",
     "📊 Insights & Model Explainability",
-    "📋 DoR Priority Register",
+    "📋 DoR Engineering BoQ Register",
 ])
 
 # === TAB 1: INTERACTIVE MAP WITH LANDMARK FLY-TO ===
 with tab_explore:
-    col_jump, col_leg = st.columns([1.1, 2.2])
+    col_jump, col_layer, col_leg = st.columns([1.2, 1.0, 1.8])
     with col_jump:
         landmarks = {
             "Full BP Highway Overview (157.6 km)": ([27.36, 85.82], 10),
@@ -314,28 +428,52 @@ with tab_explore:
             "Sector S4: Mahabharat Ridge & Sindhuli Gadhi": ([27.27, 85.94], 12),
             "Sector S5: Chure Foothills & Bardibas Junction": ([27.06, 85.89], 12),
         }
-        chosen_view = st.selectbox("Quick-Jump to Corridor Landmark:", list(landmarks.keys()))
+        chosen_view = st.selectbox("Quick-Jump to Landmark:", list(landmarks.keys()))
         map_center, map_zoom = landmarks[chosen_view]
+
+    with col_layer:
+        map_color_mode = st.selectbox(
+            "Color Map By:",
+            ["Hazard Risk Tier", "PuLP Budget Allocation Plan"],
+        )
 
     with col_leg:
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-        st.markdown("""
-        <div class="soft-legend">
-            <span><i class="dot" style="background:#E11D48;"></i>Critical (≥70)</span>
-            <span><i class="dot" style="background:#F59E0B;"></i>High (50–69)</span>
-            <span><i class="dot" style="background:#38BDF8;"></i>Moderate (35–49)</span>
-            <span><i class="dot" style="background:#10B981;"></i>Low / Routine (&lt;35)</span>
-        </div>
-        """, unsafe_allow_html=True)
+        if map_color_mode == "Hazard Risk Tier":
+            st.markdown("""
+            <div class="soft-legend">
+                <span><i class="dot" style="background:#E11D48;"></i>Critical (≥70)</span>
+                <span><i class="dot" style="background:#F59E0B;"></i>High (50–69)</span>
+                <span><i class="dot" style="background:#38BDF8;"></i>Moderate (35–49)</span>
+                <span><i class="dot" style="background:#10B981;"></i>Routine (&lt;35)</span>
+            </div>
+            """, unsafe_allow_html=True)
+        else:
+            st.markdown("""
+            <div class="soft-legend">
+                <span><i class="dot" style="background:#0F766E;"></i>Funded in Optimal Plan</span>
+                <span><i class="dot" style="background:#F59E0B;"></i>Deferred (Budget Limit)</span>
+                <span><i class="dot" style="background:#D1D5DB;"></i>Routine Upkeep</span>
+            </div>
+            """, unsafe_allow_html=True)
 
-    def soft_color(score):
-        if score >= 70:
-            return "#E11D48"   # Rose Red
-        elif score >= 50:
-            return "#F59E0B"   # Warm Amber
-        elif score >= 35:
-            return "#38BDF8"   # Sky Blue
-        return "#10B981"       # Emerald Green
+    def segment_color(props):
+        if map_color_mode == "Hazard Risk Tier":
+            s = props["active_score"]
+            if s >= 70:
+                return "#E11D48"
+            elif s >= 50:
+                return "#F59E0B"
+            elif s >= 35:
+                return "#38BDF8"
+            return "#10B981"
+        else:
+            st_val = props["budget_status"]
+            if st_val == "Funded (Optimal FY Plan)":
+                return "#0F766E"
+            elif st_val == "Deferred (Budget Cap)":
+                return "#F59E0B"
+            return "#D1D5DB"
 
     m = folium.Map(location=map_center, zoom_start=map_zoom, tiles="CartoDB positron")
     folium.TileLayer(
@@ -348,93 +486,93 @@ with tab_explore:
 
     folium.GeoJson(
         df_view,
-        name="NH13 Risk Alignment",
+        name="NH13 Alignment",
         style_function=lambda feat: {
-            "color": soft_color(feat["properties"]["active_score"]),
+            "color": segment_color(feat["properties"]),
             "weight": 5,
-            "opacity": 0.9,
+            "opacity": 0.92,
         },
         tooltip=folium.GeoJsonTooltip(
-            fields=["station", "dor_sector", "slope_deg", "height_above_river_m", "active_score"],
-            aliases=["Station:", "Sector:", "Slope (°):", "Height Above River (m):", f"{score_label}:"],
+            fields=["station", "dor_sector", "active_score", "countermeasure", "est_cost_lakhs", "budget_status"],
+            aliases=["Station:", "Sector:", f"{score_label}:", "Prescribed Design:", "Est. Cost (NPR Lakhs):", "Budget Plan:"],
         ),
     ).add_to(m)
 
     folium.LayerControl().add_to(m)
-    st_folium(m, use_container_width=True, height=460, returned_objects=[])
+    st_folium(m, use_container_width=True, height=450, returned_objects=[])
 
-    # Clean Longitudinal Profile Chart
-    fig_line = go.Figure()
-    fig_line.add_trace(
-        go.Scatter(
-            x=df_view["chainage_km"],
-            y=df_view["active_score"],
-            mode="lines",
-            line=dict(color="#0F766E", width=1.6),
-            fill="tozeroy",
-            fillcolor="rgba(15, 118, 110, 0.08)",
-            customdata=np.stack((df_view["station"], df_view["dor_sector"]), axis=-1),
-            hovertemplate="<b>Station %{customdata[0]}</b> (%{x:.1f} km)<br>%{customdata[1]}<br>Score: <b>%{y:.1f}</b><extra></extra>",
+# === TAB 2: PULP BUDGET OPTIMIZER & COUNTERMEASURE BREAKDOWN ===
+with tab_optimizer:
+    st.markdown("#### Optimal Capital Allocation Summary (PuLP MILP Solver)")
+    st.caption(
+        f"Under an annual budget ceiling of **NPR {annual_budget_m:,} Million ({annual_budget_m/10:.1f} Crore)**, "
+        f"the solver funds **{len(funded_df)} stations ({len(funded_df)*0.1:.1f} km)** totaling **NPR {funded_spend_cr:.2f} Crore**."
+    )
+
+    col_opt1, col_opt2 = st.columns(2)
+
+    with col_opt1:
+        sec_budget = (
+            df_view[df_view["active_score"] >= 35]
+            .groupby(["dor_sector", "budget_status"], as_index=False)
+            .agg(cost_crore=("est_cost_lakhs", lambda x: round(x.sum() / 100.0, 2)))
         )
-    )
-    fig_line.add_hline(y=70, line_dash="dot", line_color="#E11D48", annotation_text="Critical Threshold (70)")
-    fig_line.update_layout(
-        title=dict(text="Longitudinal Risk Profile (0+000 Dhulikhel → 157+600 Bardibas)", font=dict(size=14, color="#1F2937")),
-        height=270,
-        margin=dict(l=15, r=15, t=40, b=15),
-        paper_bgcolor="#FFFFFF",
-        plot_bgcolor="#FAFAFA",
-        xaxis_title="Distance from Dhulikhel (km)",
-        yaxis_title=score_label,
-        yaxis=dict(range=[0, 105], gridcolor="#F3F4F6"),
-        xaxis=dict(gridcolor="#F3F4F6"),
-    )
-    st.plotly_chart(fig_line, use_container_width=True)
-
-# === TAB 2: CHARTS, SHAP & STATION INSPECTOR ===
-with tab_insights:
-    c1, c2 = st.columns(2)
-    with c1:
-        tier_df = df_view.groupby("tier_label", as_index=False).size()
-        tier_df["km"] = tier_df["size"] * 0.1
-        fig_pie = px.pie(
-            tier_df,
-            names="tier_label",
-            values="km",
-            hole=0.58,
-            title="Maintenance Tier Share (km)",
-            color="tier_label",
+        fig_b = px.bar(
+            sec_budget,
+            x="dor_sector",
+            y="cost_crore",
+            color="budget_status",
+            barmode="stack",
+            title="Funded vs. Deferred Capital Need by Sector (NPR Crore)",
             color_discrete_map={
-                "Tier 1: Immediate Protection": "#E11D48",
-                "Tier 2: Slope / Gabion": "#F59E0B",
-                "Tier 3: Drainage & Bio-Eng": "#38BDF8",
-                "Tier 4: Routine Maintenance": "#10B981",
+                "Funded (Optimal FY Plan)": "#0F766E",
+                "Deferred (Budget Cap)": "#F59E0B",
             },
         )
-        fig_pie.update_layout(height=340, margin=dict(l=10, r=10, t=40, b=10), paper_bgcolor="#FFFFFF")
-        st.plotly_chart(fig_pie, use_container_width=True)
-
-    with c2:
-        sec_df = df_view.groupby("dor_sector", as_index=False).agg(avg_score=("active_score", "mean"))
-        fig_sec = px.bar(
-            sec_df,
-            x="avg_score",
-            y="dor_sector",
-            orientation="h",
-            title="Average Risk Score by DoR Sector",
-            color_discrete_sequence=["#0F766E"],
-        )
-        fig_sec.update_layout(
-            height=340,
+        fig_b.update_layout(
+            height=370,
             margin=dict(l=10, r=10, t=40, b=10),
             paper_bgcolor="#FFFFFF",
             plot_bgcolor="#FAFAFA",
-            xaxis_title="Mean Score (0–100)",
-            yaxis_title="",
+            xaxis_title="",
+            yaxis_title="NPR Crore",
+            xaxis_tickangle=-15,
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
         )
-        st.plotly_chart(fig_sec, use_container_width=True)
+        st.plotly_chart(fig_b, use_container_width=True)
 
-    st.divider()
+    with col_opt2:
+        cm_summary = (
+            funded_df.groupby("countermeasure", as_index=False)
+            .agg(
+                stations=("station", "count"),
+                total_crore=("est_cost_lakhs", lambda x: round(x.sum() / 100.0, 2)),
+            )
+            .sort_values("total_crore", ascending=True)
+        )
+        if len(cm_summary) > 0:
+            fig_cm = px.bar(
+                cm_summary,
+                x="total_crore",
+                y="countermeasure",
+                orientation="h",
+                title="Funded Investment by Engineering Countermeasure (NPR Crore)",
+                color_discrete_sequence=["#0F766E"],
+            )
+            fig_cm.update_layout(
+                height=370,
+                margin=dict(l=10, r=10, t=40, b=10),
+                paper_bgcolor="#FFFFFF",
+                plot_bgcolor="#FAFAFA",
+                xaxis_title="Allocated Budget (NPR Crore)",
+                yaxis_title="",
+            )
+            st.plotly_chart(fig_cm, use_container_width=True)
+        else:
+            st.info("Increase the annual capital budget slider in the sidebar to fund structural countermeasures.")
+
+# === TAB 3: INSIGHTS & SHAP EXPLAINABILITY ===
+with tab_insights:
     col_shap, col_card = st.columns([1.15, 1])
     with col_shap:
         st.markdown("#### Model Feature Importance (SHAP Audit)")
@@ -444,16 +582,16 @@ with tab_insights:
             st.caption("Upload `bp_highway_shap_summary.png` to display the SHAP summary chart.")
 
     with col_card:
-        st.markdown("#### Inspect Individual 100m Station")
+        st.markdown("#### Inspect Individual 100m Station & Design")
         stations_sorted = df_view.sort_values("active_score", ascending=False)["station"].tolist()
         sel_st = st.selectbox("Choose Chainage Station:", stations_sorted)
         r = df_view[df_view["station"] == sel_st].iloc[0]
 
         st.markdown(f"""
         <div class="metric-box">
-            <div class="metric-title">{r['dor_sector']}</div>
+            <div class="metric-title">{r['dor_sector']} • {r['budget_status']}</div>
             <div class="metric-num">Station {r['station']} • {r['active_score']:.1f}/100</div>
-            <div class="metric-note">{r['tier_label']}</div>
+            <div class="metric-note">{r['countermeasure']}</div>
         </div>
         """, unsafe_allow_html=True)
 
@@ -461,21 +599,41 @@ with tab_insights:
         a.metric("Cut-Slope Angle", f"{r['slope_deg']:.1f}°")
         b.metric("Height Above River", f"{r['height_above_river_m']:.1f} m")
         c, d = st.columns(2)
-        c.metric("Elevation", f"{r['elev_m']:.0f} m")
+        c.metric("Est. Structural Cost", f"NPR {r['est_cost_lakhs']:.1f} Lakhs")
         d.metric("Detour Delay", f"+{r['detour_penalty_hr']:.2f} hrs")
 
-# === TAB 3: PRIORITY REGISTER ===
+# === TAB 4: ENGINEERING BOQ & PRIORITY REGISTER ===
 with tab_data:
-    st.markdown("#### DoR Maintenance Priority Register")
-    n_rows = st.slider("Rows to display:", 10, 150, 25, step=5)
-    cols = ["station", "dor_sector", "tier_label", "slope_deg", "height_above_river_m", "detour_penalty_hr", "active_score"]
+    st.markdown("#### DoR Preliminary Engineering Estimate & Priority Register")
+    filter_choice = st.radio(
+        "Filter Register:",
+        ["All Critical & High-Risk Stations", "Only PuLP-Funded Stations (FY Optimal Plan)"],
+        horizontal=True,
+    )
+
+    reg_source = funded_df if filter_choice == "Only PuLP-Funded Stations (FY Optimal Plan)" else df_view
+    n_rows = st.slider("Rows to display:", 10, 350, 30, step=10)
+
+    cols = [
+        "station",
+        "dor_sector",
+        "budget_status",
+        "countermeasure",
+        "est_cost_lakhs",
+        "slope_deg",
+        "height_above_river_m",
+        "detour_penalty_hr",
+        "active_score",
+    ]
     reg_df = (
-        df_view.sort_values("active_score", ascending=False)
+        reg_source.sort_values(by="active_score", ascending=False)
         .head(n_rows)[cols]
         .rename(columns={
             "station": "Station",
             "dor_sector": "Sector",
-            "tier_label": "Maintenance Tier",
+            "budget_status": "Budget Status",
+            "countermeasure": "Prescribed Countermeasure",
+            "est_cost_lakhs": "Est. Cost (NPR Lakhs)",
             "slope_deg": "Slope (°)",
             "height_above_river_m": "River Clearance (m)",
             "detour_penalty_hr": "Detour (hr)",
@@ -484,8 +642,8 @@ with tab_data:
     )
     st.dataframe(reg_df, use_container_width=True, height=400)
     st.download_button(
-        "Download Priority Table (CSV)",
+        "Download Engineering Estimate & Priority Register (CSV)",
         data=reg_df.to_csv(index=False).encode("utf-8"),
-        file_name="BP_Highway_Priority_Register.csv",
+        file_name="BP_Highway_DoR_Optimal_BoQ_Register.csv",
         mime="text/csv",
     )
