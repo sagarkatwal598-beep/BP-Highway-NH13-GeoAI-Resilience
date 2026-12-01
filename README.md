@@ -1,5 +1,6 @@
  
 # BP Highway (NH13) GeoAI Corridor Resilience & Capital Optimization Engine
+https://bp-highway-nh13-geoai-resilience-mpsumqdpsvcje5xsmew5tx.streamlit.app/
 
 An end-to-end Geospatial AI, network criticality, and operations-research decision-support platform built for **Nepal's National Highway 13 (BP Highway: Dhulikhel – Nepalthok – Khurkot – Sindhulimadhi – Bardibas)**. 
 
